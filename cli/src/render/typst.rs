@@ -63,6 +63,7 @@ const THEME_LIST: [&str; 5] = ["light", "rust", "coal", "navy", "ayu"];
 #[derive(Debug, Clone, Default)]
 pub struct CompilePageSetting {
     pub with_outline: bool,
+    pub only_theme: Option<ImmutStr>,
 }
 
 pub struct TypstRenderer {
@@ -233,7 +234,13 @@ impl TypstRenderer {
 
     pub fn compile_pages_by_outline(&self, path: &Path) -> Result<Vec<BookMetaElem>> {
         // compile entry file as a single webpage
-        self.compile_page_with(path, CompilePageSetting { with_outline: true })?;
+        self.compile_page_with(
+            path,
+            CompilePageSetting {
+                with_outline: true,
+                ..Default::default()
+            },
+        )?;
 
         let res = THEME_LIST
             .into_par_iter()
@@ -265,7 +272,11 @@ impl TypstRenderer {
 
         // todo: review me.
         if !task.ctx.static_html {
-            let res = THEME_LIST
+            let themes: Vec<&str> = match settings.only_theme.as_deref() {
+                Some(t) if THEME_LIST.contains(&t) => vec![t],
+                _ => THEME_LIST.to_vec(),
+            };
+            let res = themes
                 .into_par_iter()
                 .map(|theme| {
                     let mut task = self.spawn_with_theme(path, theme)?;

@@ -12,7 +12,7 @@ use crate::{
     },
     error::prelude::*,
     project::{ChapterArtifact, JsonContent, Project},
-    render::{HtmlRenderContext, SearchCtx, SearchRenderer},
+    render::{CompilePageSetting, HtmlRenderContext, SearchCtx, SearchRenderer},
     tui_error, tui_info,
 };
 
@@ -24,7 +24,17 @@ impl Project {
     pub(super) fn compile_once(
         &mut self,
         ac: &BTreeMap<ImmutStr, usize>,
+        sr: SearchRenderer,
+    ) -> Result<()> {
+        self.compile_once_with(ac, sr, true, None)
+    }
+
+    pub(super) fn compile_once_with(
+        &mut self,
+        ac: &BTreeMap<ImmutStr, usize>,
         mut sr: SearchRenderer,
+        update_search: bool,
+        only_theme: Option<&ImmutStr>,
     ) -> Result<()> {
         self.prepare_chapters();
 
@@ -40,13 +50,15 @@ impl Project {
             },
             &self.chapters, // todo: only render changed
             ac,
-            |path| self.compile_chapter(path),
+            |path| self.compile_chapter(path, only_theme),
         )?;
 
-        sr.build(&serach_ctx.items.into_inner().unwrap())?;
+        if update_search {
+            sr.build(&serach_ctx.items.into_inner().unwrap())?;
 
-        if sr.config.copy_js {
-            sr.render_search_index(&self.dest_dir)?;
+            if sr.config.copy_js {
+                sr.render_search_index(&self.dest_dir)?;
+            }
         }
 
         Ok(())
@@ -104,10 +116,14 @@ impl Project {
         }
     }
 
-    fn compile_chapter(&self, path: &str) -> Result<ChapterArtifact> {
+    fn compile_chapter(
+        &self,
+        path: &str,
+        only_theme: Option<&ImmutStr>,
+    ) -> Result<ChapterArtifact> {
         tui_info!(h "Compiling", "{path}");
         let instant = std::time::Instant::now();
-        let res = self.compile_chapter_(path);
+        let res = self.compile_chapter_(path, only_theme);
         let elapsed = instant.elapsed();
         if let Err(e) = &res {
             tui_error!("{path}: compile error: {e}");
@@ -118,10 +134,20 @@ impl Project {
         res
     }
 
-    fn compile_chapter_(&self, path: &str) -> Result<ChapterArtifact> {
+    fn compile_chapter_(
+        &self,
+        path: &str,
+        only_theme: Option<&ImmutStr>,
+    ) -> Result<ChapterArtifact> {
         // todo: description for single document
         let task_doc = if self.need_compile() {
-            Some(self.tr.compile_page(Path::new(path))?)
+            Some(self.tr.compile_page_with(
+                Path::new(path),
+                CompilePageSetting {
+                    only_theme: only_theme.cloned(),
+                    ..Default::default()
+                },
+            )?)
         } else {
             None
         };

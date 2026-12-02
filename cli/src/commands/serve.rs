@@ -1,4 +1,4 @@
-use std::{convert::Infallible, net::SocketAddr};
+use std::{convert::Infallible, net::SocketAddr, path::PathBuf};
 
 use reflexo_typst::{error::prelude::*, ImmutStr};
 use serde::{Deserialize, Serialize};
@@ -13,24 +13,131 @@ use crate::{
 
 const LIVE_RELOAD_SERVER_EVENT: &str = r#"
 <script>
-  console.log("Live reload script loaded");
-  const u = new URL("/live-reload", window.location.origin);
-  u.searchParams.set("location", window.location.pathname);
-  const eventSource = new EventSource(u);
-
-  eventSource.onmessage = (event) => {
-    if (event.data === "reload") {
-      window.location.reload();
+  (() => {
+    console.log("Live reload script loaded");
+    const scrollKey = "shiroa-live-scroll:" + window.location.pathname;
+    const savedScroll = sessionStorage.getItem(scrollKey);
+    if (savedScroll !== null) {
+      sessionStorage.removeItem(scrollKey);
+      const y = Number.parseFloat(savedScroll);
+      if (Number.isFinite(y)) {
+        requestAnimationFrame(() => window.scrollTo(0, y));
+      }
     }
-  };
 
-  const heartbeat = () => {
-    const u = new URL("/heartbeat", window.location.origin);
+    function syncAttrs(cur, next) {
+      for (const attr of Array.from(cur.attributes)) {
+        if (!next.hasAttribute(attr.name)) {
+          cur.removeAttribute(attr.name);
+        }
+      }
+      for (const attr of Array.from(next.attributes)) {
+        if (cur.getAttribute(attr.name) !== attr.value) {
+          cur.setAttribute(attr.name, attr.value);
+        }
+      }
+    }
+
+    function morphNode(cur, next) {
+      if (cur.nodeType !== next.nodeType || cur.nodeName !== next.nodeName) {
+        cur.replaceWith(next.cloneNode(true));
+        return;
+      }
+      if (cur.nodeType === Node.TEXT_NODE || cur.nodeType === Node.COMMENT_NODE) {
+        if (cur.textContent !== next.textContent) {
+          cur.textContent = next.textContent;
+        }
+        return;
+      }
+      if (cur.nodeType !== Node.ELEMENT_NODE) {
+        return;
+      }
+      syncAttrs(cur, next);
+      const curChildren = Array.from(cur.childNodes);
+      const nextChildren = Array.from(next.childNodes);
+      const minLen = Math.min(curChildren.length, nextChildren.length);
+      for (let i = 0; i < minLen; i++) {
+        morphNode(curChildren[i], nextChildren[i]);
+      }
+      for (let i = minLen; i < nextChildren.length; i++) {
+        cur.appendChild(nextChildren[i].cloneNode(true));
+      }
+      for (let i = curChildren.length - 1; i >= minLen; i--) {
+        cur.removeChild(curChildren[i]);
+      }
+    }
+
+    let patching = false;
+    let pendingPatch = false;
+    async function applyLiveUpdate() {
+      if (patching) {
+        pendingPatch = true;
+        return;
+      }
+      patching = true;
+      try {
+        const curMain = document.querySelector("main");
+        const isDynamic = curMain && curMain.querySelector(".typst-app, .typst-preload-content");
+        if (!curMain || isDynamic) {
+          sessionStorage.setItem(scrollKey, String(window.scrollY));
+          window.location.reload();
+          return;
+        }
+        const resp = await fetch(window.location.href, { cache: "no-store" });
+        if (!resp.ok) {
+          window.location.reload();
+          return;
+        }
+        const html = await resp.text();
+        const doc = new DOMParser().parseFromString(html, "text/html");
+        const nextMain = doc.querySelector("main");
+        if (!nextMain || nextMain.querySelector(".typst-app, .typst-preload-content")) {
+          sessionStorage.setItem(scrollKey, String(window.scrollY));
+          window.location.reload();
+          return;
+        }
+        const scrollY = window.scrollY;
+        morphNode(curMain, nextMain);
+        if (doc.title && document.title !== doc.title) {
+          document.title = doc.title;
+        }
+        window.scrollTo(0, scrollY);
+      } catch (err) {
+        console.error("Live patch failed, falling back to reload:", err);
+        window.location.reload();
+      } finally {
+        patching = false;
+        if (pendingPatch) {
+          pendingPatch = false;
+          applyLiveUpdate();
+        }
+      }
+    }
+
+    const u = new URL("/live-reload", window.location.origin);
     u.searchParams.set("location", window.location.pathname);
-    fetch(u).catch((err) => console.error("Failed to send heartbeat:", err));
-  };
-  heartbeat();
-  setInterval(heartbeat, 3000);
+    const eventSource = new EventSource(u);
+
+    eventSource.onmessage = (event) => {
+      if (event.data === "reload") {
+        applyLiveUpdate();
+      }
+    };
+
+    const heartbeat = () => {
+      const u = new URL("/heartbeat", window.location.origin);
+      u.searchParams.set("location", window.location.pathname);
+      if (typeof window.getTypstTheme === "function") {
+        const theme = window.getTypstTheme();
+        if (theme) {
+          u.searchParams.set("theme", theme);
+        }
+      }
+      fetch(u).catch((err) => console.error("Failed to send heartbeat:", err));
+    };
+    heartbeat();
+    setInterval(heartbeat, 3000);
+  })();
 </script>
 "#;
 
@@ -55,28 +162,52 @@ pub async fn serve(args: ServeArgs) -> Result<()> {
     #[derive(Serialize, Deserialize)]
     struct LocationQuery {
         location: String,
+        #[serde(default)]
+        theme: Option<String>,
+    }
+
+    #[derive(Deserialize)]
+    struct LiveEditRequest {
+        path: String,
+        #[serde(default)]
+        content: Option<String>,
     }
 
     let live_reload = warp::path("live-reload").and(warp::get()).map(move || {
-            let mut backend_rx = btx.subscribe();
-            warp::sse::reply(warp::sse::keep_alive().stream(async_stream::stream! {
-                while let Ok(WatchSignal::Reload) = backend_rx.recv().await {
-                    // tui_hint!("Live reload triggered");
-                    yield Ok::<warp::sse::Event, Infallible>(warp::sse::Event::default().data("reload"));
-                }
-            }))
+        let mut backend_rx = btx.subscribe();
+        warp::sse::reply(warp::sse::keep_alive().stream(async_stream::stream! {
+            while let Ok(WatchSignal::Reload) = backend_rx.recv().await {
+                // tui_hint!("Live reload triggered");
+                yield Ok::<warp::sse::Event, Infallible>(warp::sse::Event::default().data("reload"));
+            }
+        }))
+    });
+
+    let live_edit_tx = hb_tx.clone();
+    let live_edit = warp::path("live-edit")
+        .and(warp::post())
+        .and(warp::body::content_length_limit(16 * 1024 * 1024))
+        .and(warp::body::json())
+        .map(move |req: LiveEditRequest| {
+            let _ = live_edit_tx.send(ServeEvent::ShadowFile {
+                path: PathBuf::from(req.path),
+                content: req.content,
+            });
+            warp::reply::with_status("", warp::http::StatusCode::OK)
         });
+
     let heartbeat = warp::path("heartbeat")
         .and(warp::get())
         .and(warp::query::<LocationQuery>())
         .map(move |query: LocationQuery| {
             let location = ImmutStr::from(query.location);
-            let _ = hb_tx.send(ServeEvent::HoldPath(location.clone(), true));
+            let theme = query.theme.map(ImmutStr::from);
+            let _ = hb_tx.send(ServeEvent::HoldPath(location.clone(), true, theme.clone()));
             let hb_tx = hb_tx.clone();
             tokio::spawn(async move {
                 // Simulate some work
                 tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
-                let _ = hb_tx.send(ServeEvent::HoldPath(location, false));
+                let _ = hb_tx.send(ServeEvent::HoldPath(location, false, theme));
             });
             warp::reply::with_status("", warp::http::StatusCode::OK)
         });
@@ -107,7 +238,7 @@ pub async fn serve(args: ServeArgs) -> Result<()> {
         }
     });
 
-    let server = live_reload.boxed().or(heartbeat
+    let server = live_reload.boxed().or(live_edit.boxed()).or(heartbeat
         .boxed()
         .or(fallback.boxed())
         .with(warp::compression::gzip()));
