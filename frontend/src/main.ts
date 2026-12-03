@@ -220,7 +220,9 @@ window.typstBookRenderHtmlPage = function (
     // todo: don't modify this attribute here, instead hide detail in typst.ts
     preloadContent.removeAttribute('data-applied-width');
 
-    const artifactData = await fetch(`${relPath}.${theme}.html`).then(response => response.text());
+    const artifactData = await fetch(`${relPath}.${theme}.html`, { cache: 'no-store' }).then(
+      response => response.text(),
+    );
 
     const themePreloadContent = document.createElement('div');
     themePreloadContent.className = 'typst-preload-content';
@@ -395,7 +397,7 @@ window.typstBookRenderPage = function (
     // todo: don't modify this attribute here, instead hide detail in typst.ts
     appElem.removeAttribute('data-applied-width');
 
-    const artifactData = await fetch(`${relPath}.${theme}.multi.sir.in`)
+    const artifactData = await fetch(`${relPath}.${theme}.multi.sir.in`, { cache: 'no-store' })
       .then(response => response.arrayBuffer())
       .then(buffer => new Uint8Array(buffer));
 
@@ -440,7 +442,7 @@ window.typstBookRenderPage = function (
     });
   }
 
-  reloadArtifact(currTheme).then((dom: TypstDomDocument) => {
+  reloadArtifact(currTheme).then(() => {
     let base: Promise<any> = Promise.resolve();
 
     window.typstChangeTheme = () => {
@@ -453,13 +455,9 @@ window.typstBookRenderPage = function (
       return reloadArtifact(currTheme);
     };
 
-    const viewportHandler = () => dom.addViewportChange();
+    const viewportHandler = () => dom?.addViewportChange();
     window.addEventListener('resize', viewportHandler);
     window.addEventListener('scroll', viewportHandler);
-    dom.impl.disposeList.push(() => {
-      window.removeEventListener('resize', viewportHandler);
-      window.removeEventListener('scroll', viewportHandler);
-    });
     window.typstRerender = viewportHandler;
 
     // trigger again to regard user changed theme during first reloading

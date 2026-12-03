@@ -161,4 +161,5 @@ impl Project {
 pub struct ChapterArtifact {
     pub description: Option<EcoString>,
     pub content: String,
+    pub paged_changed: bool,
 }

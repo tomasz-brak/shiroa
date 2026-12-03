@@ -89,20 +89,55 @@ pub fn create_dirs<P: AsRef<Path>>(path: P) -> Result<()> {
     fs::create_dir_all(path).map_err(error_once_map!("create_dirs"))
 }
 
-pub fn write_file<P: AsRef<Path>, C: AsRef<[u8]>>(path: P, contents: C) -> Result<()> {
+pub fn write_file_if_changed<P: AsRef<Path>, C: AsRef<[u8]>>(path: P, contents: C) -> Result<bool> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
     let path = path.as_ref();
+    let bytes = contents.as_ref();
     if path.exists() {
         if !path.is_file() {
             return Err(error_once!("Cannot write file: not a file at path", path: path.display()));
         }
         // todo: check mtime
         // check content
-        if fs::read(path).map_err(error_once_map!("write_file: read"))? == contents.as_ref() {
-            return Ok(());
+        if fs::read(path).map_err(error_once_map!("write_file: read"))? == bytes {
+            return Ok(false);
         }
     }
 
-    fs::write(path, contents.as_ref()).map_err(error_once_map!("write_file: write"))
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("shiroa");
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = parent.join(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+
+    if let Err(err) = fs::write(&tmp_path, bytes) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(error_once_map!("write_file: write")(err));
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        // On Windows, rename over an existing file can fail; fall back cleanly.
+        #[cfg(windows)]
+        let retry = fs::remove_file(path).and_then(|_| fs::rename(&tmp_path, path));
+        #[cfg(not(windows))]
+        let retry: io::Result<()> = Err(err);
+
+        if let Err(final_err) = retry {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(error_once_map!("write_file: rename")(final_err));
+        }
+    }
+
+    Ok(true)
+}
+
+pub fn write_file<P: AsRef<Path>, C: AsRef<[u8]>>(path: P, contents: C) -> Result<()> {
+    write_file_if_changed(path, contents).map(|_| ())
 }
 
 pub fn copy_dir_embedded(src: &include_dir::Dir, dst: &Path) -> Result<()> {
@@ -120,4 +155,32 @@ pub fn copy_dir_embedded(src: &include_dir::Dir, dst: &Path) -> Result<()> {
         write_file(t, entry.contents())?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atomic_write_reports_changes_and_leaves_no_tmp() {
+        let dir = std::env::temp_dir().join(format!("shiroa-utils-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("sample.html");
+
+        assert!(write_file_if_changed(&target, b"hello").unwrap());
+        assert_eq!(fs::read(&target).unwrap(), b"hello");
+
+        assert!(!write_file_if_changed(&target, b"hello").unwrap());
+        assert!(write_file_if_changed(&target, b"world").unwrap());
+        assert_eq!(fs::read(&target).unwrap(), b"world");
+
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["sample.html"]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

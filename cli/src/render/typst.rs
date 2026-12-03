@@ -14,7 +14,7 @@ use reflexo_typst::{
     font::system::SystemFontSearcher,
     package::{registry::HttpRegistry, RegistryPathMapper},
     path::{unix_slash, PathClean},
-    print_diagnostics, static_html,
+    print_diagnostics,
     system::SystemWorldComputeGraph,
     vector::{
         ir::{LayoutRegionNode, Module, Page, PageMetadata},
@@ -54,16 +54,41 @@ use crate::{
     render::SearchCtx,
     utils::{
         create_dirs, interner::SpanInternerImpl, make_absolute, make_absolute_from, write_file,
-        UnwrapOrExit,
+        write_file_if_changed, UnwrapOrExit,
     },
 };
 
-const THEME_LIST: [&str; 5] = ["light", "rust", "coal", "navy", "ayu"];
+pub const THEME_LIST: [&str; 5] = ["light", "rust", "coal", "navy", "ayu"];
+pub const LAYOUT_WIDTHS: [f64; 5] = [750., 650., 550., 450., 350.];
+
+/// Maps a viewport/container width in CSS pixels to the exact Typst layout
+/// width bucket selected by `reflexo-vec2dom`'s `checkout_layout`.
+pub fn snap_layout_width(px_width: f64) -> f64 {
+    if !px_width.is_finite() || px_width <= 0.0 {
+        return LAYOUT_WIDTHS[0];
+    }
+    const EPS: f64 = 1e-2;
+    let first = LAYOUT_WIDTHS[0];
+    if first < px_width + EPS {
+        return first;
+    }
+    let last = *LAYOUT_WIDTHS.last().unwrap();
+    if last + EPS > px_width {
+        return last;
+    }
+    for w in LAYOUT_WIDTHS {
+        if w < px_width + EPS {
+            return w;
+        }
+    }
+    last
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct CompilePageSetting {
     pub with_outline: bool,
     pub only_theme: Option<ImmutStr>,
+    pub only_width: Option<f64>,
 }
 
 pub struct TypstRenderer {
@@ -117,7 +142,7 @@ impl TypstRenderer {
                 .map(|s| Arc::new(Regex::new(&s).context("invalid regex").unwrap_or_exit())),
         )));
         // compiler.set_extension("multi.sir.in".to_owned());
-        compiler.set_layout_widths([750., 650., 550., 450., 350.].map(TypstAbs::pt).into());
+        compiler.set_layout_widths(LAYOUT_WIDTHS.map(TypstAbs::pt).into());
         // let compiler =
         //     CompileReporter::new(compiler).
         // with_generic_reporter(ConsoleDiagReporter::default());
@@ -254,7 +279,14 @@ impl TypstRenderer {
         res.ok_or_else(|| error_once!("compile pages by outline"))
     }
 
-    pub fn compile_page(&self, path: &Path) -> Result<(TypstRenderTask, Arc<TypstHtmlDocument>)> {
+    pub fn is_static_html(&self) -> bool {
+        self.ctx.static_html
+    }
+
+    pub fn compile_page(
+        &self,
+        path: &Path,
+    ) -> Result<(TypstRenderTask, Arc<TypstHtmlDocument>, bool)> {
         self.compile_page_with(path, CompilePageSetting::default())
     }
 
@@ -262,7 +294,7 @@ impl TypstRenderer {
         &self,
         path: &Path,
         settings: CompilePageSetting,
-    ) -> Result<(TypstRenderTask, Arc<TypstHtmlDocument>)> {
+    ) -> Result<(TypstRenderTask, Arc<TypstHtmlDocument>, bool)> {
         if self.ctx.static_html && settings.with_outline {
             return Err(error_once!("outline is not supported in static paged mode"));
         }
@@ -270,6 +302,7 @@ impl TypstRenderer {
         let mut task = self.spawn(path)?;
         let doc = task.compile_html_page_with()?;
 
+        let mut paged_changed = false;
         // todo: review me.
         if !task.ctx.static_html {
             let themes: Vec<&str> = match settings.only_theme.as_deref() {
@@ -282,11 +315,12 @@ impl TypstRenderer {
                     let mut task = self.spawn_with_theme(path, theme)?;
                     task.compile_paged_page_with(settings.clone())
                 })
-                .collect::<Result<()>>();
-            print_diag_or_error(task.world(), res)?;
+                .collect::<Result<Vec<bool>>>();
+            let changed_list = print_diag_or_error(task.world(), res)?;
+            paged_changed = changed_list.into_iter().any(|c| c);
         }
 
-        Ok((task, doc))
+        Ok((task, doc, paged_changed))
     }
 
     pub fn generate_desc(doc: &TypstDocument) -> Result<String> {
@@ -299,14 +333,14 @@ impl TypstRenderer {
         chapters: &[ChapterItem],
         filter: &BTreeMap<ImmutStr, usize>,
         compiler: impl Fn(&str) -> Result<ChapterArtifact> + Send + Sync,
-    ) -> Result<()> {
-        chapters
+    ) -> Result<Vec<ImmutStr>> {
+        let changed = chapters
             .into_par_iter()
             .enumerate()
-            .map(|(idx, ch)| {
+            .map(|(idx, ch)| -> Result<Option<ImmutStr>> {
                 if let Some(raw_path) = ch.path.as_deref() {
                     if !filter.is_empty() && !filter.contains_key(raw_path) {
-                        return Ok(());
+                        return Ok(None);
                     }
 
                     let path = ctx.dest_dir.join(raw_path);
@@ -329,15 +363,22 @@ impl TypstRenderer {
                     log::info!("rendered chapter {raw_path} in {:?}", instant.elapsed());
 
                     create_dirs(path.parent().unwrap())?;
-                    write_file(path.with_extension("html"), &content)?;
+                    let mut file_changed = art.paged_changed;
+                    file_changed |= write_file_if_changed(path.with_extension("html"), &content)?;
                     if idx == 0 {
-                        write_file(ctx.dest_dir.join("index.html"), content)?;
+                        file_changed |=
+                            write_file_if_changed(ctx.dest_dir.join("index.html"), content)?;
+                    }
+                    if file_changed {
+                        return Ok(Some(ImmutStr::from(raw_path)));
                     }
                 }
 
-                Ok(())
+                Ok(None)
             })
-            .collect::<Result<()>>()
+            .collect::<Result<Vec<_>>>()?;
+
+        Ok(changed.into_iter().flatten().collect())
     }
 }
 
@@ -827,7 +868,7 @@ impl TypstRenderTask {
         for chp in separated_chapters.content {
             let mut path = self.ctx.dest_dir.clone();
             path.push(chp.0);
-            std::fs::write(path, chp.1.to_bytes()).unwrap_or_exit();
+            write_file(path, chp.1.to_bytes())?;
         }
 
         Ok(inferred)
@@ -843,19 +884,17 @@ impl TypstRenderTask {
     }
 
     pub fn compile_html_page_with(&mut self) -> Result<Arc<TypstHtmlDocument>> {
-        let doc = self.pure_compile::<TypstHtmlDocument>()?;
-        let res = self
-            .report(static_html(&doc))
-            .ok_or_else(|| error_once!("failed to render html page"))?;
-        let body = self.report(res.body()).expect("failed to render body");
-
-        let dest = self.ctx.module_dest_path();
-        std::fs::write(&dest, body).unwrap_or_exit();
-
-        Ok(doc)
+        self.pure_compile::<TypstHtmlDocument>()
     }
 
-    pub fn compile_paged_page_with(&mut self, settings: CompilePageSetting) -> Result<()> {
+    pub fn compile_paged_page_with(&mut self, settings: CompilePageSetting) -> Result<bool> {
+        if let Some(width) = settings.only_width {
+            let snapped = snap_layout_width(width);
+            self.ctx
+                .compiler
+                .set_layout_widths([TypstAbs::pt(snapped)].into());
+        }
+
         // let path = path.clone().to_owned();
         self.ctx
             .compiler
@@ -911,10 +950,10 @@ impl TypstRenderTask {
         if let Some(doc) = res {
             let content = doc.to_bytes();
             let dest = self.ctx.module_dest_path();
-            std::fs::write(&dest, content).unwrap_or_exit();
+            return write_file_if_changed(&dest, content);
         }
 
-        Ok(())
+        Ok(false)
     }
 }
 

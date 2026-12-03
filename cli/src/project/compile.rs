@@ -25,8 +25,8 @@ impl Project {
         &mut self,
         ac: &BTreeMap<ImmutStr, usize>,
         sr: SearchRenderer,
-    ) -> Result<()> {
-        self.compile_once_with(ac, sr, true, None)
+    ) -> Result<Vec<ImmutStr>> {
+        self.compile_once_with(ac, sr, true, None, None)
     }
 
     pub(super) fn compile_once_with(
@@ -35,7 +35,8 @@ impl Project {
         mut sr: SearchRenderer,
         update_search: bool,
         only_theme: Option<&ImmutStr>,
-    ) -> Result<()> {
+        only_width: Option<f64>,
+    ) -> Result<Vec<ImmutStr>> {
         self.prepare_chapters();
 
         let serach_ctx = SearchCtx {
@@ -43,14 +44,14 @@ impl Project {
             items: Mutex::new(vec![]),
         };
 
-        self.tr.render_chapters(
+        let changed = self.tr.render_chapters(
             HtmlRenderContext {
                 search: &serach_ctx,
                 dest_dir: &self.dest_dir,
             },
             &self.chapters, // todo: only render changed
             ac,
-            |path| self.compile_chapter(path, only_theme),
+            |path| self.compile_chapter(path, only_theme, only_width),
         )?;
 
         if update_search {
@@ -61,7 +62,7 @@ impl Project {
             }
         }
 
-        Ok(())
+        Ok(changed)
     }
 
     fn prepare_chapters(&mut self) {
@@ -120,10 +121,11 @@ impl Project {
         &self,
         path: &str,
         only_theme: Option<&ImmutStr>,
+        only_width: Option<f64>,
     ) -> Result<ChapterArtifact> {
         tui_info!(h "Compiling", "{path}");
         let instant = std::time::Instant::now();
-        let res = self.compile_chapter_(path, only_theme);
+        let res = self.compile_chapter_(path, only_theme, only_width);
         let elapsed = instant.elapsed();
         if let Err(e) = &res {
             tui_error!("{path}: compile error: {e}");
@@ -138,6 +140,7 @@ impl Project {
         &self,
         path: &str,
         only_theme: Option<&ImmutStr>,
+        only_width: Option<f64>,
     ) -> Result<ChapterArtifact> {
         // todo: description for single document
         let task_doc = if self.need_compile() {
@@ -145,6 +148,7 @@ impl Project {
                 Path::new(path),
                 CompilePageSetting {
                     only_theme: only_theme.cloned(),
+                    only_width,
                     ..Default::default()
                 },
             )?)
@@ -152,7 +156,7 @@ impl Project {
             None
         };
 
-        let (task, html_doc) = task_doc.context("no task document")?;
+        let (task, html_doc, paged_changed) = task_doc.context("no task document")?;
 
         let res = task
             .report(static_html(&html_doc))
@@ -163,6 +167,7 @@ impl Project {
         Ok(ChapterArtifact {
             content,
             description: res.description().cloned(),
+            paged_changed,
         })
     }
 }
